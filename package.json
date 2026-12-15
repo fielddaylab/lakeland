@@ -1,0 +1,16 @@
+{
+  "name": "lakeland",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Lakeland - Field Day. OpenGameData logging via opengamedata-log-js.",
+  "scripts": {
+    "build:log": "esbuild src/ogdlog.entry.js --bundle --format=iife --global-name=OGDLogBundle --target=es2017 --alias:firebase/app=./src/firebase-stub.js --alias:firebase/analytics=./src/firebase-stub.js --outfile=src/ogdlog.bundle.js",
+    "build": "npm run build:log"
+  },
+  "dependencies": {
+    "opengamedata-log-js": "3.0.0-rc1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}
