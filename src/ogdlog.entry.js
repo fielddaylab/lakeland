@@ -119,9 +119,42 @@ function slog(app_id, app_version) {
     self.events = LakelandEvents;
     self.eventsByCode = LAKELAND_BY_CODE;
 
-    if (self.player_id) {
-        self.logger.setUserId(self.player_id);
-    }
+    // --- OGD 1.0 enrichment: game_state and player_history -------------------
+    // Lakeland's problem is the opposite of the other games': it already sends
+    // a huge amount of state, but only inside the PERIODIC GAMESTATE snapshot
+    // (category 0). Every other event -- a buy, a harvest, a click -- carries no
+    // indication of how the farm was doing when it happened, so interpreting one
+    // means joining back to the last snapshot.
+    //
+    // game_state carries the four small scalars that answer that, and NOTHING
+    // ELSE. The tile / farmbit / item arrays are deliberately excluded: they are
+    // already in event_data, they are thousands of characters each, and the
+    // standard explicitly warns against object graphs in game_state.
+    //   m  = money
+    //   sp = simulation speed
+    //   rn = 1 while it is raining
+    //   cp = checkpoints completed
+    //
+    // These values are read out of the GAMESTATE payloads (and the MONEYRATE /
+    // SPEED / RAINSTARTED / RAINSTOPPED events) as they go past, so logging.js
+    // needs no changes. Between snapshots the value is therefore the last known
+    // one, which is correct for game_state: it describes the state at the
+    // instant before the event, to the precision the game itself reports.
+    self.state = { m: 0, sp: 2, rn: 0, cp: 0 };
+
+    // player_history: cumulative progress not visible in a single session.
+    //   cp = checkpoints completed, ac = achievements earned
+    self.history = { cp: 0, ac: 0 };
+
+    // NOTE: setUserId's second argument becomes the `player_history` form field,
+    // and it is sent whether or not a player_id is present. The game's existing
+    // player_id URL param IS the v1.0 `player_id` schema element -- it is fed
+    // straight through here rather than being duplicated into game_state.
+    self.pushHistory = function () {
+        self.logger.setUserId(self.player_id, self.history);
+    };
+    self.pushHistory();
+    // ------------------------------------------------------------------------
 
     // Lakeland identifies events only by the numeric category code.
     self.resolveEvent = function (data) {
@@ -151,7 +184,43 @@ function slog(app_id, app_version) {
             event_data[k] = data[k];
         }
 
+        // --- enrichment: state is read out of the payloads already in flight --
+        // game_state describes the instant BEFORE the event, so it is attached
+        // first and only then advanced from this event's own payload.
+        self.logger.setGameState(self.state);
         self.logger.logEvent(evt.id, evt.name, event_data);
+
+        let payload = null;
+        if (typeof data.event_data_complex === "string") {
+            try { payload = JSON.parse(data.event_data_complex); } catch (e) { payload = null; }
+        } else if (data.event_data_complex && typeof data.event_data_complex === "object") {
+            payload = data.event_data_complex;
+        }
+
+        if (payload) {
+            // The periodic snapshot is the authoritative source for all four.
+            if (evt.name === "GAMESTATE") {
+                if (typeof payload.money === "number") self.state.m = payload.money;
+                if (typeof payload.speed === "number") self.state.sp = payload.speed;
+                if (payload.raining !== undefined) self.state.rn = payload.raining ? 1 : 0;
+                if (typeof payload.num_checkpoints_completed === "number") {
+                    self.state.cp = payload.num_checkpoints_completed;
+                    self.history.cp = payload.num_checkpoints_completed;
+                }
+            }
+            // ...and these events update individual values between snapshots.
+            if (evt.name === "MONEYRATE" && typeof payload.money === "number") {
+                self.state.m = payload.money;
+            }
+            if (evt.name === "SPEED" && typeof payload.speed === "number") {
+                self.state.sp = payload.speed;
+            }
+        }
+        if (evt.name === "RAINSTARTED") self.state.rn = 1;
+        if (evt.name === "RAINSTOPPED") self.state.rn = 0;
+        if (evt.name === "ACHIEVEMENT") { self.history.ac++; self.pushHistory(); }
+        if (evt.name === "CHECKPOINT") { self.history.cp++; self.pushHistory(); }
+        // ---------------------------------------------------------------------
     };
 
     self.flush = function () {
