@@ -114,21 +114,29 @@ check(mySlog.logger.getSchemaVersion() === DEFAULT_SCHEMA,
       "schema version is the package default (" + DEFAULT_SCHEMA + "), not overridden");
 
 // Lakeland's send_log() shape, for a representative spread of its category enum.
-// The category index is the ONLY event identifier on the wire, so each is checked
-// back to its expected name.
+// The category index is the ONLY event identifier on the wire, so each case pins
+// the code -> name -> OGD event_id chain end to end. Asserting the event_id by
+// its enum PATH (not just `typeof === "number"`) is what makes this a real
+// check: both this test and src/ogdlog.entry.js read the same
+// LAKELAND_CATEGORY_TABLE, so a wrong-but-valid mapping would satisfy a type
+// check in both places and ship silently. Stating the expected path per code
+// breaks that agreement. The spread deliberately covers both halves of the
+// model: player-initiated categories (PlayerAction) and simulation-reported
+// ones (SystemAction).
+const E = OGDEvents;
 const lakCases = [
-    [0,  "GAMESTATE"],
-    [1,  "STARTGAME"],
-    [3,  "SELECTTILE"],
-    [7,  "BUY"],
-    [8,  "CANCELBUY"],
-    [15, "SKIPTUTORIAL"],
-    [18, "FARMBITDEATH"],
-    [23, "ENDGAME"],
-    [31, "NEWFARMBIT"],
-    [38, "RAINSTARTED"],
-    [40, "RESET"],
-    [42, "FARMGROWTH"],
+    [0,  "GAMESTATE",    E.SystemAction.SimulationExecution.AdvanceSimulation],
+    [1,  "STARTGAME",     E.Meta.SessionLifecycle.SessionStarted],
+    [3,  "SELECTTILE",    E.PlayerAction.PointAndClick.SelectObject],
+    [7,  "BUY",           E.PlayerAction.ResourceManagement.Buy],
+    [8,  "CANCELBUY",     E.PlayerAction.InterfaceStructuralNavigation.CancelSelection],
+    [15, "SKIPTUTORIAL",  E.NarrativeCommunication.Tutorialization.SkipTutorial],
+    [18, "FARMBITDEATH",  E.SystemAction.EntityResourceChanges.RemoveEntity],
+    [23, "ENDGAME",       E.Meta.SessionLifecycle.SessionEnded],
+    [31, "NEWFARMBIT",    E.SystemAction.EntityResourceChanges.CreateEntity],
+    [38, "RAINSTARTED",   E.SystemAction.SystemSignaling.StartSystemSignal],
+    [40, "RESET",         E.SystemAction.SimulationExecution.ResetSimulation],
+    [42, "FARMGROWTH",    E.SystemAction.EntityResourceChanges.IncrementResource],
 ];
 for (const [code] of lakCases) {
     mySlog.log({ level: 1, event: "CUSTOM", event_custom: code,
@@ -146,11 +154,11 @@ check(req.method === "POST", "POSTs");
 check(url.searchParams.get("game_id") === "LAKELAND", "game_id=LAKELAND");
 check(params.get("log_version") === "1", "log_version sent as a session form field");
 check(params.get("session_id") && params.get("session_id").length === 17, "17-digit session_id");
-check(events.every(e => typeof e.event_id === "number"), "every event carries a numeric event_id");
 check(events.every(e => "event_data" in e), "every event carries event_data (log.php rejects v1.0 events without it)");
 check(events.every(e => "session_sequence_index" in e), "session_sequence_index present");
 
 const dataOf = (e) => typeof e.event_data === "string" ? JSON.parse(e.event_data) : (e.event_data || {});
+const segOf = (e) => typeof e.game_segment === "string" ? JSON.parse(e.game_segment) : (e.game_segment || {});
 check(events.every(e => !("level" in dataOf(e))), "level moved out of event_data into game_segment");
 check(events.every(e => dataOf(e).event_data_complex !== undefined),
       "the game's own event_data_complex payload is passed through untouched");
@@ -160,7 +168,67 @@ check(JSON.stringify(events.map(e => e.event_name)) ===
       JSON.stringify(lakCases.map(c => c[1])),
       "every numeric category code resolved to its correct event name");
 check(events.length === lakCases.length, "all twelve sampled events in the batch");
-check(events.every(e => "game_segment" in e), "game_segment carries the level");
+check(events.every(e => "game_segment" in e), "game_segment is present on every event");
+
+// --- each event's ACTUAL code, paired by position AND name -----------------
+// The legacy numeric category index is the only identifier the game sends, so
+// this asserts the whole chain: event_custom N -> the right name -> the right
+// OGD event_id. Both name and code are checked together so a reordering of the
+// category table fails loudly rather than silently asserting the wrong row.
+lakCases.forEach(([code, name, id], i) => {
+    const e = events[i] || {};
+    check(e.event_name === name && e.event_id === id,
+          "event_custom " + code + " -> " + name + " carrying event_id " + id +
+          " (got " + e.event_name + "/" + e.event_id + ")");
+});
+
+// --- literal pins: catch a silent upstream RENUMBERING ---------------------
+// Every assertion above is expressed in enum paths, so it follows the package
+// wherever it goes -- if opengamedata-log-js renumbered SessionStarted, the game
+// and this test would move together and nothing would fail, while every
+// already-collected row in the database kept the old code. These literals are
+// the only check that can see that happen. There is no documented code table in
+// this repo's README.md to assert against, so the literal lives here with the
+// enum it must equal named beside it.
+// Verified against opengamedata-log-js 3.0.0-rc1 (package.json dependency).
+check(OGDEvents.Meta.SessionLifecycle.SessionStarted === 1100,
+      "package code pin: Meta.SessionLifecycle.SessionStarted === 1100");
+check(OGDEvents.Meta.SessionLifecycle.SessionEnded === 1103,
+      "package code pin: Meta.SessionLifecycle.SessionEnded === 1103");
+check(OGDEvents.PlayerAction.PointAndClick.SelectObject === 4200,
+      "package code pin: PlayerAction.PointAndClick.SelectObject === 4200");
+check(OGDEvents.PlayerAction.ResourceManagement.Buy === 4500,
+      "package code pin: PlayerAction.ResourceManagement.Buy === 4500");
+check(OGDEvents.PlayerAction.InterfaceStructuralNavigation.CancelSelection === 4707,
+      "package code pin: PlayerAction.InterfaceStructuralNavigation.CancelSelection === 4707");
+check(OGDEvents.NarrativeCommunication.Tutorialization.SkipTutorial === 2214,
+      "package code pin: NarrativeCommunication.Tutorialization.SkipTutorial === 2214");
+check(OGDEvents.SystemAction.SimulationExecution.AdvanceSimulation === 7304,
+      "package code pin: SystemAction.SimulationExecution.AdvanceSimulation === 7304");
+check(OGDEvents.SystemAction.SimulationExecution.ResetSimulation === 7305,
+      "package code pin: SystemAction.SimulationExecution.ResetSimulation === 7305");
+check(OGDEvents.SystemAction.EntityResourceChanges.CreateEntity === 7110,
+      "package code pin: SystemAction.EntityResourceChanges.CreateEntity === 7110");
+check(OGDEvents.SystemAction.EntityResourceChanges.RemoveEntity === 7111,
+      "package code pin: SystemAction.EntityResourceChanges.RemoveEntity === 7111");
+check(OGDEvents.SystemAction.EntityResourceChanges.IncrementResource === 7120,
+      "package code pin: SystemAction.EntityResourceChanges.IncrementResource === 7120");
+check(OGDEvents.SystemAction.SystemSignaling.StartSystemSignal === 7600,
+      "package code pin: SystemAction.SystemSignaling.StartSystemSignal === 7600");
+
+// --- payload VALUES, not just presence -------------------------------------
+// Every log() call above passed level: 1, and the adapter must move it into the
+// game segment rather than drop it. Asserting the VALUE (not just the key)
+// proves the level the game set is the level that reaches the wire.
+check(events.every(e => segOf(e).level === 1),
+      "game_segment carries level 1 -- the level every log() call above set");
+
+// The game's own payload must round-trip verbatim: each case passed its own
+// category code plus money=150, so assert both came back per event.
+check(lakCases.every(([code], i) => {
+    const payload = JSON.parse(dataOf(events[i]).event_data_complex);
+    return payload.code === code && payload.money === 150;
+}), "every event's event_data_complex round-trips its own category code and money=150");
 
 console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
 process.exit(failures === 0 ? 0 : 1);
