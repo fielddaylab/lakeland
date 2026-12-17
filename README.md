@@ -1,9 +1,124 @@
 # Lakeland
+
 ## Logging Events
-Each log is sent with a number of fields required by [simplelog](https://github.com/fielddaylab/simplelog). Simple log allows for a custom field called event_data_complex along with its category enumerator:
-  event_custom: category enumerator
-  event_data_complex: JSON.stringify(log_data)
-Each log_data is a JSON object for that specific category as defined below.
+
+Lakeland logs through the [opengamedata-log-js](https://github.com/opengamedata/ogd-log-js)
+package (`3.0.0-rc1`), emitting the **OpenGameData 1.0 event schema**. The
+endpoint and schema version are inherited from the package and are not set by
+the game.
+
+Every event still funnels through `send_log()` in `src/logging.js`, and the
+`log_data` object is preserved verbatim inside `event_data` as
+`event_data_complex`, so every query written against the simplelog era still
+resolves. The per-category payload documentation below is unchanged.
+
+### OGD 1.0 data schema
+
+Elements the game populates, beyond the required
+`game_id` / `session_id` / `timestamp` / `source_version` / `schema_version` / `log_version`:
+
+| Element | Scope | Value |
+| --- | --- | --- |
+| `event_id` | per event | Standard catalog code; see [Event Categories](#event-categories) |
+| `event_name` | per event | The `LOG_CATEGORY_*` name for the event's index |
+| `event_data` | per event | The original `log_data`, verbatim, as `event_data_complex` |
+| `game_segment` | per event | `{ "level": <int> }` |
+| `game_state` | per event | `{ "m", "sp", "rn", "cp" }` — see below |
+| `game_time` | per event | Seconds since session start (set by the package) |
+| `session_sequence_index` | per event | Event ordinal within the session (set by the package) |
+| `player_id` | per session | The `player_id` URL parameter, when present (see [Study recruitment](#study-recruitment)) |
+| `player_history` | per session | `{ "cp": <int>, "ac": <int> }` — see below |
+| `platform` | per session | `{ "user_agent": "..." }` (set by the package) |
+
+Not sent: `game_configuration` (Lakeland's language and audio settings are
+*player* preferences, not developer-set simulation parameters, so the field
+would carry an empty object), `condition`, `instance_id`,
+`authoritative_timestamp`, `private_metadata`.
+
+#### `game_state` — how the farm was doing, just before the event
+
+Lakeland's situation is the reverse of the other Yard games: it already sends a
+great deal of state, but **only inside the periodic `gamestate` snapshot**
+(category 0). Every other event — a buy, a harvest, a click — carried no
+indication of how the farm was doing when it happened, so interpreting one meant
+joining back to the previous snapshot.
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `m` | int | Money. |
+| `sp` | int | Simulation speed. |
+| `rn` | 0 \| 1 | 1 while it is raining. |
+| `cp` | int | Checkpoints completed. |
+
+**Four scalars, and nothing else.** The `tiles`, `farmbits` and `items` arrays
+are deliberately *excluded*: they are already in `event_data`, they are
+thousands of characters each, and the standard explicitly warns against object
+graphs in `game_state`. A smoke-test assertion enforces this — if any array ever
+leaks into `game_state`, the test fails.
+
+The values are read out of the `gamestate` payloads (and the `moneyrate`,
+`speed`, `rainstarted` and `rainstopped` events) as they pass through the
+logging shim, so `src/logging.js` needed no changes. Between snapshots the
+value is the last one the game reported, which is the correct semantics for
+`game_state`: the state at the instant before the event, to the precision the
+game itself publishes.
+
+#### `player_history` — cumulative progress
+
+| Key | Type | Meaning |
+| --- | --- | --- |
+| `cp` | int | Checkpoints completed. |
+| `ac` | int | Achievements earned. |
+
+#### Measured cost — and why this game needs two numbers
+
+Enrichment was gated on a measurement, not an estimate: `make bytes` replays a
+representative session through both the branch-head and the enriched bundle and
+sums the real captured POST bodies.
+
+Lakeland's event sizes are extremely skewed, so a single mean is misleading.
+Measured distribution over the baseline session:
+
+| | bytes |
+| --- | --- |
+| median POST | 604 |
+| median excluding `gamestate` | 602 |
+| smallest / largest POST | 564 / 49,654 |
+| **6 `gamestate` events as a share of all session bytes** | **65.21%** |
+
+A handful of enormous snapshots carry two thirds of the traffic. That *flatters*
+any fixed-size addition, so two figures are reported:
+
+| | baseline | enriched | delta |
+| --- | --- | --- | --- |
+| whole session | 456,688 | 483,971 | **+5.97%** |
+| **excluding `gamestate` (the typical event)** | 158,898 | 185,461 | **+16.72%** |
+
+**The 20% gate is applied to +16.72%**, the conservative figure, not the
+flattering +5.97%. Quoting 5.97% would be true and misleading: it only looks
+that cheap because it is diluted by payloads the change does not touch. For the
+events an analyst actually reads one at a time, enrichment costs 16.72%.
+
+Per field, probed against the baseline over the whole session: `game_state`
++3.57%, `player_history` +3.10%. `game_configuration` measured +1.28% for an
+empty object and was dropped.
+
+Representative session: 1 STARTGAME + 6 `gamestate` snapshots + 3 CHECKPOINT +
+the interaction and simulation mix (selects, buys, road builds, harvests, milk
+and poop, eating, emotes, rain, achievements, counters) + 1 ENDGAME = 225
+events. Simulation-reported events are the most frequent category, as in real
+play.
+
+#### Study recruitment
+
+A `player_id` URL parameter is validated against **`/^([0-9])+$/` — digits
+only**. This **deliberately diverges** from crystal, waves and jowilder, which
+accept `/^([a-zA-Z][0-9]{3})$/`; the divergence is preserved, not normalised,
+and a smoke-test assertion checks that a letter-prefixed id valid in those games
+is still rejected here. An invalid value **redirects the browser** to
+`https://fielddaylab.wisc.edu/studies/lakeland`. This is game behaviour. A valid
+value feeds the 1.0 `player_id` element directly — it is not duplicated into
+`game_state`.
 
 #### Bugs
 1. There would be 'grave' entries from farmbitdeaths that gives nulls. E.g. [0,0,null,null,null]. The bug doesn't come from normal in-game deaths, the last farmbit death or resetting the game.
@@ -35,48 +150,66 @@ Versions:
 22. Commented out emote logging entirely. (8/5/2025)
 
 ### Event Categories
-0. [gamestate](#gamestate)
-1. [startgame](#startgame)
-2. [checkpoint](#checkpoint)
-3. [selecttile](#selecttile)
-4. [selectfarmbit](#selectfarmbit)
-5. [selectitem](#selectitem)
-6. [selectbuy](#selectbuy)
-7. [buy](#buy)
-8. [cancelbuy](#cancelbuy)
-9. [roadbuilds](#roadbuilds)
-10. [tileuseselect](#tileuseselect)
-11. [itemuseselect](#itemuseselect)
-12. [togglenutrition](#togglenutrition)
-13. [toggleshop](#toggleshop)
-14. [toggleachievements](#toggleachievements)
-15. [skiptutorial](#skiptutorial)
-16. [speed](#speed)
-17. [achievement](#achievement)
-18. [farmbitdeath](#farmbitdeath)
-19. [blurb](#blurb)
-20. [click](#click)
-21. [rainstopped](#rainstopped)
-22. [history](#history)
-23. [endgame](#endgame)
-24. [emote](#emote)
-25. [farmfail](#farmfail)
-26. [bloom](#bloom)
-27. [farmharvested](#farmharvested)
-28. [milkproduced](#milkproduced)
-29. [poopproduced](#poopproduced)
-30. [debug](#debug)
-31. [newfarmbit](#newfarmbit)
-32. [availablefood](#availablefood)
-33. [moneyrate](#moneyrate)
-34. [sadfarmbits](#sadfarmbits)
-35. [lakenutrition](#lakenutrition)
-36. [salestart](#salestart)
-37. [saleend](#saleend)]
-38. [rainstarted](#rainstarted)
-39. [eatfood](#eatfood)
-40. [reset](#reset)
-41. [farmgrowth](#farmgrowth)
+
+`event_custom` (the index) is the wire value `send_log()` sends; `event_id` is
+the standard catalog code the logger attaches. The index order is fixed by the
+`LOG_CATEGORY_*` enum in `src/logging.js` and must not be reordered.
+
+> Corrected in the 1.0 round: the previous version of this list omitted
+> `count` (41) and therefore mislabelled `farmgrowth` as 41 when the enum
+> assigns it 42. The codes below are read directly out of the built bundle.
+
+| index | Event | `event_id` | Standard catalog type |
+| --- | --- | --- | --- |
+| 0 | [gamestate](#gamestate) | 7304 | SystemAction → SimulationExecution → AdvanceSimulation |
+| 1 | [startgame](#startgame) | 1100 | Meta → SessionLifecycle → SessionStarted |
+| 2 | [checkpoint](#checkpoint) | 3000 | Segmentation → GlobalGameplaySegments → StartGlobalSegment |
+| 3 | [selecttile](#selecttile) | 4200 | PlayerAction → PointAndClick → SelectObject |
+| 4 | [selectfarmbit](#selectfarmbit) | 4200 | PlayerAction → PointAndClick → SelectObject |
+| 5 | [selectitem](#selectitem) | 4200 | PlayerAction → PointAndClick → SelectObject |
+| 6 | [selectbuy](#selectbuy) | 4705 | PlayerAction → InterfaceStructuralNavigation → SelectItem |
+| 7 | [buy](#buy) | 4500 | PlayerAction → ResourceManagement → Buy |
+| 8 | [cancelbuy](#cancelbuy) | 4707 | PlayerAction → InterfaceStructuralNavigation → CancelSelection |
+| 9 | [roadbuilds](#roadbuilds) | 4101 | PlayerAction → PuzzleConstructedResponse → PlaceObjectValid |
+| 10 | [tileuseselect](#tileuseselect) | 4205 | PlayerAction → PointAndClick → UseObject |
+| 11 | [itemuseselect](#itemuseselect) | 4205 | PlayerAction → PointAndClick → UseObject |
+| 12 | [togglenutrition](#togglenutrition) | 4709 | PlayerAction → InterfaceStructuralNavigation → ToggleOverlay |
+| 13 | [toggleshop](#toggleshop) | 4709 | PlayerAction → InterfaceStructuralNavigation → ToggleOverlay |
+| 14 | [toggleachievements](#toggleachievements) | 4709 | PlayerAction → InterfaceStructuralNavigation → ToggleOverlay |
+| 15 | [skiptutorial](#skiptutorial) | 2214 | NarrativeCommunication → Tutorialization → SkipTutorial |
+| 16 | [speed](#speed) | 4603 | PlayerAction → Simulation → AdjustParameter |
+| 17 | [achievement](#achievement) | 2310 | NarrativeCommunication → PositiveFeedback → StartPositiveFeedback |
+| 18 | [farmbitdeath](#farmbitdeath) | 7111 | SystemAction → EntityResourceChanges → RemoveEntity |
+| 19 | [blurb](#blurb) | 2010 | NarrativeCommunication → Narration → StartNarration |
+| 20 | [click](#click) | 4200 | PlayerAction → PointAndClick → SelectObject |
+| 21 | [rainstopped](#rainstopped) | 7601 | SystemAction → SystemSignaling → EndSystemSignal |
+| 22 | [history](#history) | 7304 | SystemAction → SimulationExecution → AdvanceSimulation |
+| 23 | [endgame](#endgame) | 1103 | Meta → SessionLifecycle → SessionEnded |
+| 24 | [emote](#emote) | 7600 | SystemAction → SystemSignaling → StartSystemSignal |
+| 25 | [farmfail](#farmfail) | 7602 | SystemAction → SystemSignaling → ChangeSystemSignal |
+| 26 | [bloom](#bloom) | 7602 | SystemAction → SystemSignaling → ChangeSystemSignal |
+| 27 | [farmharvested](#farmharvested) | 7120 | SystemAction → EntityResourceChanges → IncrementResource |
+| 28 | [milkproduced](#milkproduced) | 7120 | SystemAction → EntityResourceChanges → IncrementResource |
+| 29 | [poopproduced](#poopproduced) | 7120 | SystemAction → EntityResourceChanges → IncrementResource |
+| 30 | [debug](#debug) | 7602 | SystemAction → SystemSignaling → ChangeSystemSignal |
+| 31 | [newfarmbit](#newfarmbit) | 7110 | SystemAction → EntityResourceChanges → CreateEntity |
+| 32 | [availablefood](#availablefood) | 7122 | SystemAction → EntityResourceChanges → UpdateCounter |
+| 33 | [moneyrate](#moneyrate) | 7122 | SystemAction → EntityResourceChanges → UpdateCounter |
+| 34 | [sadfarmbits](#sadfarmbits) | 7122 | SystemAction → EntityResourceChanges → UpdateCounter |
+| 35 | [lakenutrition](#lakenutrition) | 7122 | SystemAction → EntityResourceChanges → UpdateCounter |
+| 36 | [salestart](#salestart) | 7600 | SystemAction → SystemSignaling → StartSystemSignal |
+| 37 | [saleend](#saleend) | 7601 | SystemAction → SystemSignaling → EndSystemSignal |
+| 38 | [rainstarted](#rainstarted) | 7600 | SystemAction → SystemSignaling → StartSystemSignal |
+| 39 | [eatfood](#eatfood) | 7121 | SystemAction → EntityResourceChanges → DecrementResource |
+| 40 | [reset](#reset) | 7305 | SystemAction → SimulationExecution → ResetSimulation |
+| 41 | [count](#count) | 7122 | SystemAction → EntityResourceChanges → UpdateCounter |
+| 42 | [farmgrowth](#farmgrowth) | 7120 | SystemAction → EntityResourceChanges → IncrementResource |
+
+Player-initiated categories map under `PlayerAction`; the simulation's own
+reports map under `SystemAction`, which is why the farm's output events
+(`farmharvested`, `milkproduced`, `poopproduced`, `farmgrowth`) share
+`IncrementResource` and the various counters share `UpdateCounter`.
+
 
 ### Enumerators and Constants
 1. [Event Categories](#EventCategories)

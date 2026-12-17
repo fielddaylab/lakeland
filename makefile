@@ -14,7 +14,7 @@ EXCLUDES := --exclude=./.git --exclude=./.github --exclude=./.gitignore --exclud
 	--exclude=./rsync-exclude --exclude=./docs --exclude=./node_modules --exclude=./test \
 	--exclude=./package.json --exclude=./package-lock.json
 
-.PHONY: build clean run server bundle test img
+.PHONY: build clean run server bundle test bytes img
 
 node_modules:
 	npm ci
@@ -27,6 +27,13 @@ bundle: node_modules
 # Checks the bundled logger produces the expected OGD 1.0 request. No network.
 test: bundle
 	node test/ogdlog.smoke.js
+
+# Measures the OGD 1.0 enrichment cost in real captured POST bytes, baseline
+# (OGD1.0 branch head) vs enriched (working tree). Reports the event-size
+# distribution too: 6 gamestate snapshots carry ~65% of session bytes, so the
+# gate is applied to the delta EXCLUDING them. Needs git history.
+bytes: bundle
+	node test/ogdbytes.js
 
 build: bundle
 	rm -rf $(OUT) && mkdir -p $(OUT)

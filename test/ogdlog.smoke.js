@@ -45,7 +45,10 @@ if (!fs.existsSync(bundle)) {
 }
 
 const sandbox = Object.assign({}, sandboxBase, {
-    location: { search: "", replace: () => {} },
+    // A valid DIGITS-ONLY study player_id (Lakeland's regex diverges from the
+    // other games on purpose), so the asserted batch is the one a real study
+    // participant produces: player_id and player_history both populated.
+    location: { search: "?player_id=4821", replace: () => {} },
     document: { cookie: "" },
 });
 sandbox.window = sandbox;
@@ -138,9 +141,16 @@ const lakCases = [
     [40, "RESET",         E.SystemAction.SimulationExecution.ResetSimulation],
     [42, "FARMGROWTH",    E.SystemAction.EntityResourceChanges.IncrementResource],
 ];
-for (const [code] of lakCases) {
+for (const [code, name] of lakCases) {
+    // The GAMESTATE snapshot is the authoritative source of the enriched
+    // game_state scalars, so give it the real payload shape (logging.js:350).
+    const payload = name === "GAMESTATE"
+        ? { code, tiles: "1,2,3", farmbits: "4,5", items: "6",
+            money: 150, speed: 3, raining: true, num_checkpoints_completed: 2,
+            achievements: [1, 0, 0], gametime: 600 }
+        : { code, money: 150 };
     mySlog.log({ level: 1, event: "CUSTOM", event_custom: code,
-        event_data_complex: JSON.stringify({ code, money: 150 }) });
+        event_data_complex: JSON.stringify(payload) });
 }
 mySlog.flush();
 
@@ -229,6 +239,68 @@ check(lakCases.every(([code], i) => {
     const payload = JSON.parse(dataOf(events[i]).event_data_complex);
     return payload.code === code && payload.money === 150;
 }), "every event's event_data_complex round-trips its own category code and money=150");
+
+// --- OGD 1.0 enrichment -----------------------------------------------------
+const stateOf = (e) => typeof e.game_state === "string" ? JSON.parse(e.game_state) : (e.game_state || {});
+
+check(events.every(e => "game_state" in e), "every event carries game_state");
+check(events.every(e => {
+    const g = stateOf(e);
+    return typeof g.m === "number" && typeof g.sp === "number" &&
+           typeof g.rn === "number" && typeof g.cp === "number";
+}), "game_state is exactly the four scalars {m, sp, rn, cp}");
+check(events.every(e => Object.keys(stateOf(e)).length === 4),
+      "game_state carries no extra fields (bloat guard)");
+
+// THE IMPORTANT ONE for this game: the tile/farmbit/item arrays are enormous and
+// already in event_data. They must never leak into the per-event game_state.
+check(events.every(e => {
+    const g = stateOf(e);
+    return !("tiles" in g) && !("farmbits" in g) && !("items" in g) &&
+           !("achievements" in g) && !("curr_selection_data" in g) &&
+           !("camera_center" in g);
+}), "no arrays or object graphs in game_state (tiles/farmbits/items stay in event_data)");
+check(events.every(e => Object.values(stateOf(e)).every(v => typeof v === "number")),
+      "every game_state value is a scalar number");
+
+// game_state describes the instant BEFORE the event: the GAMESTATE snapshot is
+// first in this batch, so its own values are not yet reflected in its own
+// game_state -- they appear on the events that follow it.
+check(events[0].event_name === "GAMESTATE" && stateOf(events[0]).m === 0,
+      "game_state on the first GAMESTATE is the pre-event state (money not yet applied)");
+check(stateOf(events[1]).m === 150 && stateOf(events[1]).sp === 3 &&
+      stateOf(events[1]).rn === 1 && stateOf(events[1]).cp === 2,
+      "the GAMESTATE snapshot's scalars are carried onto every following event");
+
+// The tile array stays in event_data, unmodified.
+check(dataOf(events[0]).event_data_complex &&
+      JSON.parse(dataOf(events[0]).event_data_complex).tiles === "1,2,3",
+      "the GAMESTATE tile array is still in event_data, untouched");
+
+// player_history rides as a once-per-POST session form field, not per event.
+check(params.get("player_history") !== null,
+      "player_history is sent as a session form field");
+const hist = JSON.parse(params.get("player_history"));
+check(typeof hist.cp === "number" && typeof hist.ac === "number" &&
+      Object.keys(hist).length === 2,
+      "player_history is exactly the two counters {cp, ac}");
+
+// player_id: the game's existing URL param feeds the v1.0 schema element.
+check(params.get("player_id") === "4821",
+      "the game's player_id URL param feeds the v1.0 player_id element");
+check(events.every(e => !("player_id" in stateOf(e))),
+      "player_id is NOT duplicated into game_state");
+
+// game_configuration was measured at +1.28% and dropped: Lakeland's
+// language/audio settings are player preferences, not developer-set simulation
+// parameters, so the field would carry an empty object.
+check(params.get("game_configuration") === null,
+      "game_configuration is not sent (player preferences are not a game configuration)");
+
+// NOTE: Lakeland's DIGITS-ONLY player_id regex (/^([0-9])+$/, diverging from
+// crystal/waves/jowilder on purpose) is asserted above, near the top of this
+// file -- including that a letter-prefixed id valid in the OTHER games is still
+// rejected here. That divergence must not be normalised.
 
 console.log(failures === 0 ? "\nPASS" : "\n" + failures + " FAILURE(S)");
 process.exit(failures === 0 ? 0 : 1);
