@@ -1,2 +1,6 @@
 .DS_Store
 /dist
+
+# OGD 1.0 logger port: build outputs
+node_modules/
+src/ogdlog.bundle.js
